@@ -52,7 +52,14 @@ private enum MaskError: Error {
 
 private let encoder = JSONEncoder()
 private let decoder = JSONDecoder()
-private let context = CIContext(options: [.cacheIntermediates: false])
+
+// Requests are processed sequentially by the stdin loop, so the cached Core
+// Image context never crosses an execution boundary.
+private final class MaskRenderer: @unchecked Sendable {
+    let context = CIContext(options: [.cacheIntermediates: false])
+}
+
+private let renderer = MaskRenderer()
 
 private func emit(_ response: MaskResponse) {
     guard let data = try? encoder.encode(response),
@@ -143,7 +150,7 @@ private func writeMask(_ buffer: CVPixelBuffer, output: URL) throws {
         .appendingPathComponent(".\(output.lastPathComponent).\(UUID().uuidString).tmp.png")
     defer { try? FileManager.default.removeItem(at: temporary) }
 
-    try context.writePNGRepresentation(
+    try renderer.context.writePNGRepresentation(
         of: image,
         to: temporary,
         format: .RGBA8,
