@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <linearGradient id="icon-bg" x1="180" y1="100" x2="850" y2="930" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#2A2B34"/>
+      <stop offset="0.56" stop-color="#191A21"/>
+      <stop offset="1" stop-color="#101116"/>
+    </linearGradient>
+    <linearGradient id="icon-edge" x1="160" y1="70" x2="850" y2="950" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="0.5" stop-color="#FFFFFF" stop-opacity="0.035"/>
+      <stop offset="1" stop-color="#000000" stop-opacity="0.2"/>
+    </linearGradient>
+    <linearGradient id="icon-top" x1="290" y1="265" x2="735" y2="495" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#AEB5C1"/>
+    </linearGradient>
+    <linearGradient id="icon-bottom" x1="285" y1="535" x2="740" y2="765" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#CDAAFF"/>
+      <stop offset="0.48" stop-color="#A286EB"/>
+      <stop offset="1" stop-color="#7274D5"/>
+    </linearGradient>
+    <filter id="icon-shadow" x="0" y="0" width="1024" height="1024" filterUnits="userSpaceOnUse">
+      <feDropShadow dx="0" dy="28" stdDeviation="34" flood-color="#050507" flood-opacity="0.42"/>
+    </filter>
+  </defs>
+  <g filter="url(#icon-shadow)">
+    <rect x="64" y="52" width="896" height="896" rx="208" fill="url(#icon-bg)"/>
+    <rect x="65.5" y="53.5" width="893" height="893" rx="206.5" stroke="url(#icon-edge)" stroke-width="3"/>
+  </g>
+  <g stroke="url(#icon-top)" stroke-width="46" stroke-linecap="round">
+    <path d="M292 446V480"/>
+    <path d="M356 384V482"/>
+    <path d="M420 326V478"/>
+    <path d="M484 288V468"/>
+    <path d="M548 280V462"/>
+    <path d="M612 300V468"/>
+    <path d="M676 344V478"/>
+    <path d="M740 404V486"/>
+  </g>
+  <g stroke="url(#icon-bottom)" stroke-width="46" stroke-linecap="round">
+    <path d="M292 534V610"/>
+    <path d="M356 538V666"/>
+    <path d="M420 546V712"/>
+    <path d="M484 558V740"/>
+    <path d="M548 552V732"/>
+    <path d="M612 542V702"/>
+    <path d="M676 532V656"/>
+    <path d="M740 524V596"/>
+  </g>
+</svg>

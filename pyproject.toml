@@ -1,0 +1,74 @@
+[build-system]
+requires = ["setuptools>=83", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "selective-hearing"
+version = "0.1.0"
+description = "A local macOS app for clicking a person in a video and hearing their voice"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{ name = "skamal23" }]
+keywords = [
+  "active-speaker-detection",
+  "audio-source-separation",
+  "computer-vision",
+  "macos",
+  "speaker-diarization",
+]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: MacOS X",
+  "Operating System :: MacOS :: MacOS X",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Topic :: Multimedia :: Sound/Audio :: Analysis",
+  "Topic :: Multimedia :: Video",
+]
+dependencies = [
+  "numpy>=1.26,<2",
+  "opencv-python==4.10.0.84",
+  "scipy>=1.13",
+  "soundfile>=0.12",
+  "python_speech_features==0.6",
+  "scenedetect>=0.7.1,<0.8",
+  "silero-vad==5.1.2",
+  "torch==2.13.0",
+]
+
+[project.scripts]
+selective-hearing-bridge = "selective_hearing.bridge:main"
+selective-hearing-models = "selective_hearing.assets:_main"
+
+[project.urls]
+Homepage = "https://github.com/skamal23/selective-hearing"
+Issues = "https://github.com/skamal23/selective-hearing/issues"
+Repository = "https://github.com/skamal23/selective-hearing"
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=9.0.3,<10",
+  "ruff>=0.12,<1",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.data-files]
+"share/doc/selective-hearing" = ["THIRD_PARTY_NOTICES.md", "LICENSES/*.txt"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = [
+  "long_media: duration and resume tests using large generated media",
+  "real_model: opt-in tests using real model checkpoints and user-provided media",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]

@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: macos-14
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+          cache: pip
+
+      - name: Install system dependencies
+        run: brew install ffmpeg
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+          python -m selective_hearing.assets --root "$PWD" lr_asd
+
+      - name: Install frontend dependencies
+        working-directory: desktop
+        run: npm ci
+
+      - name: Build native helpers
+        run: |
+          swift build --package-path native/diarizer -c release
+          swift build --package-path native/person-mask -c release
+
+      - name: Check Python
+        run: |
+          ruff check src tests
+          QT_QPA_PLATFORM=offscreen pytest -m "not real_model and not long_media"
+
+      - name: Check frontend
+        working-directory: desktop
+        run: |
+          npm test
+          npm run lint
+          npm run build
+
+      - name: Check Tauri host
+        working-directory: desktop/src-tauri
+        run: cargo test --locked
