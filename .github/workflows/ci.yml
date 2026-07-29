@@ -32,9 +32,10 @@ jobs:
 
       - name: Install Python dependencies
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e ".[dev]"
-          python -m selective_hearing.assets --root "$PWD" lr_asd
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install -e ".[dev]"
+          .venv/bin/python -m selective_hearing.assets --root "$PWD" lr_asd
 
       - name: Install frontend dependencies
         working-directory: desktop
@@ -47,8 +48,8 @@ jobs:
 
       - name: Check Python
         run: |
-          ruff check src tests
-          QT_QPA_PLATFORM=offscreen pytest -m "not real_model and not long_media"
+          .venv/bin/ruff check src tests
+          QT_QPA_PLATFORM=offscreen .venv/bin/pytest -m "not real_model and not long_media"
 
       - name: Check frontend
         working-directory: desktop
