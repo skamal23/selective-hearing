@@ -8,12 +8,20 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, Sequence
+from typing import Any, Callable, Dict, Sequence
 
 from .domain import PreparedProject, VideoInfo
 from .media import probe_video
 from .project import load_project, validate_project_media_quick
 from .recent_projects import discover_recent_projects
+from .transcript_export import render_transcript
+from .transcript_service import (
+    generate_project_transcript,
+    load_project_transcript,
+    transcript_document_payload,
+    transcript_status_payload,
+)
+from .transcription import FluidAudioTranscriber
 from .video_export import build_speaking_filter, mp4_export_arguments, prepare_speaking_ranges
 
 DEFAULT_OUTPUT_ROOT = Path.home() / "Movies" / "Selective Hearing"
@@ -103,6 +111,7 @@ def project_payload(
         },
         "tracks": tracks,
         "speakers": speakers,
+        "transcript": transcript_status_payload(project),
     }
 
 
@@ -251,6 +260,85 @@ def _export_video(manifest: Path, track_id: str, destination: Path) -> None:
     _emit({"type": "complete", "path": str(destination)})
 
 
+def _transcribe_project(
+    manifest: Path,
+    helper: Path,
+    *,
+    progress: Callable[[float, str], None],
+) -> dict:
+    project = load_project(manifest)
+    validate_project_media_quick(project)
+    progress(0.02, "Preparing the private transcription model")
+
+    def native_progress(value: float, message: str) -> None:
+        progress(
+            min(0.94, 0.02 + value * 0.92),
+            "Finalizing local transcription" if value >= 1.0 else message,
+        )
+
+    document = generate_project_transcript(
+        project,
+        FluidAudioTranscriber(helper, progress=native_progress),
+    )
+    progress(0.96, "Linking words to speakers")
+    payload = transcript_document_payload(document)
+    progress(1.0, "Transcript ready")
+    return payload
+
+
+def _transcript_status(manifest: Path) -> dict:
+    project = load_project(manifest)
+    validate_project_media_quick(project)
+    return transcript_status_payload(project)
+
+
+def _speaker_labels(project: PreparedProject) -> dict[str, str]:
+    ready = [
+        speaker
+        for speaker in project.speakers
+        if speaker.voice_status in {"ready", "legacy"}
+    ]
+    return {
+        speaker.speaker_id: f"Person {index}"
+        for index, speaker in enumerate(ready, start=1)
+    }
+
+
+def _export_transcript(
+    manifest: Path,
+    format_name: str,
+    destination: Path,
+    speaker_id: str | None,
+) -> None:
+    project = load_project(manifest)
+    validate_project_media_quick(project)
+    document = load_project_transcript(project)
+    if document is None:
+        raise ValueError("Transcript is not ready yet")
+    rendered = render_transcript(
+        document,
+        format_name,
+        labels=_speaker_labels(project),
+        speaker_id=speaker_id,
+    )
+    destination = destination.expanduser().resolve()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        prefix=f".{destination.name}.",
+        dir=destination.parent,
+        delete=False,
+    ) as handle:
+        temporary = Path(handle.name)
+        handle.write(rendered)
+    try:
+        temporary.replace(destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+    _emit({"type": "complete", "path": str(destination)})
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="selective-hearing-bridge")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -277,6 +365,19 @@ def _parser() -> argparse.ArgumentParser:
     export_video.add_argument("manifest", type=Path)
     export_video.add_argument("track_id")
     export_video.add_argument("destination", type=Path)
+
+    transcript_status = subparsers.add_parser("transcript-status")
+    transcript_status.add_argument("manifest", type=Path)
+
+    transcribe = subparsers.add_parser("transcribe")
+    transcribe.add_argument("manifest", type=Path)
+    transcribe.add_argument("helper", type=Path)
+
+    export_transcript = subparsers.add_parser("export-transcript")
+    export_transcript.add_argument("manifest", type=Path)
+    export_transcript.add_argument("format", choices=("txt", "vtt", "json"))
+    export_transcript.add_argument("destination", type=Path)
+    export_transcript.add_argument("--speaker-id")
     return parser
 
 
@@ -312,6 +413,35 @@ def main(argv: Sequence[str] | None = None) -> int:
             _export_audio(args.manifest, args.track_id, args.destination)
         elif args.command == "export-video":
             _export_video(args.manifest, args.track_id, args.destination)
+        elif args.command == "transcript-status":
+            _emit({"type": "complete", "transcript": _transcript_status(args.manifest)})
+        elif args.command == "transcribe":
+            document = _transcribe_project(
+                args.manifest,
+                args.helper,
+                progress=lambda value, message: _emit(
+                    {
+                        "type": "progress",
+                        "value": value,
+                        "message": message,
+                        "manifestPath": str(args.manifest.expanduser().resolve()),
+                    }
+                ),
+            )
+            _emit(
+                {
+                    "type": "complete",
+                    "manifestPath": str(args.manifest.expanduser().resolve()),
+                    "document": document,
+                }
+            )
+        elif args.command == "export-transcript":
+            _export_transcript(
+                args.manifest,
+                args.format,
+                args.destination,
+                args.speaker_id,
+            )
     except Exception as error:
         _emit({"type": "error", "message": str(error)})
         return 1

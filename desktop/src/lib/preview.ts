@@ -48,6 +48,45 @@ export const previewProject: PreparedProject = {
     })),
   ],
   speakers,
+  transcript: {
+    status: 'ready',
+    document: {
+      schemaVersion: 1,
+      engine: 'FluidAudio',
+      engineVersion: 'preview',
+      model: 'parakeet-tdt-0.6b-v3-coreml',
+      durationSeconds: 608.866667,
+      processingSeconds: 2.4,
+      words: [
+        { text: 'The', startSeconds: 12, endSeconds: 12.2, confidence: 0.98, speakerId: 'preview-1' },
+        { text: 'interesting', startSeconds: 12.2, endSeconds: 12.7, confidence: 0.96, speakerId: 'preview-1' },
+        { text: 'part', startSeconds: 12.7, endSeconds: 13, confidence: 0.97, speakerId: 'preview-1' },
+        { text: 'is', startSeconds: 13, endSeconds: 13.2, confidence: 0.99, speakerId: 'preview-1' },
+        { text: 'hearing', startSeconds: 13.2, endSeconds: 13.6, confidence: 0.95, speakerId: 'preview-1' },
+        { text: 'one', startSeconds: 13.6, endSeconds: 13.85, confidence: 0.98, speakerId: 'preview-1' },
+        { text: 'voice.', startSeconds: 13.85, endSeconds: 14.3, confidence: 0.97, speakerId: 'preview-1' },
+        { text: 'Exactly.', startSeconds: 23, endSeconds: 23.7, confidence: 0.96, speakerId: 'preview-2' },
+      ],
+      cues: [
+        {
+          cueId: 'cue-0001',
+          speakerId: 'preview-1',
+          startSeconds: 12,
+          endSeconds: 14.3,
+          text: 'The interesting part is hearing one voice.',
+          wordIndices: [0, 1, 2, 3, 4, 5, 6],
+        },
+        {
+          cueId: 'cue-0002',
+          speakerId: 'preview-2',
+          startSeconds: 23,
+          endSeconds: 23.7,
+          text: 'Exactly.',
+          wordIndices: [7],
+        },
+      ],
+    },
+  },
 }
 
 export const previewVideo = {
@@ -89,9 +128,14 @@ export const previewBackend: Backend = {
   onProgress: noopSubscription,
   onComplete: noopSubscription,
   onError: noopSubscription,
+  startTranscription: async () => undefined,
+  onTranscriptProgress: noopSubscription,
+  onTranscriptReady: noopSubscription,
+  onTranscriptError: noopSubscription,
   onFileDrop: noopSubscription,
   exportAudio: async () => null,
   exportVideo: async () => null,
+  exportTranscript: async () => null,
   segmentPerson: async () => null,
   mediaUrl: (path) => path ? `/@fs${path}` : '',
 }

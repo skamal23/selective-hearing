@@ -19,6 +19,8 @@ export interface SpeakerHit {
   videoRect: PixelRect
 }
 
+const MAX_MASK_TRANSLATION_RATIO = 0.15
+
 export function displayedVideoRect(
   containerWidth: number,
   containerHeight: number,
@@ -107,6 +109,52 @@ export function speakerHitAtPoint(
     }
   }
   return null
+}
+
+export function normalizedVideoPoint(
+  point: PixelPoint,
+  videoRect: PixelRect,
+): PixelPoint | null {
+  if (videoRect.width <= 0 || videoRect.height <= 0) return null
+  const x = (point.x - videoRect.x) / videoRect.width
+  const y = (point.y - videoRect.y) / videoRect.height
+  if (x < 0 || x > 1 || y < 0 || y > 1) return null
+  return { x, y }
+}
+
+export function speakerFaceCenterAtTime(
+  speaker: Speaker,
+  timeSeconds: number,
+  frameRate: number,
+): PixelPoint | null {
+  const observation = nearestObservation(speaker.observations, timeSeconds)
+  const tolerance = Math.max(0.021, 0.55 / Math.max(frameRate, 1))
+  if (!observation || Math.abs(observation[0] - timeSeconds) > tolerance) return null
+  const [, x, y, width, height] = observation
+  return { x: x + width / 2, y: y + height / 2 }
+}
+
+export function translatedMaskRect(
+  videoRect: PixelRect,
+  capturedFace: PixelPoint,
+  currentFace: PixelPoint,
+): PixelRect {
+  const maximumX = videoRect.width * MAX_MASK_TRANSLATION_RATIO
+  const maximumY = videoRect.height * MAX_MASK_TRANSLATION_RATIO
+  const movementX = Math.max(
+    -maximumX,
+    Math.min(maximumX, (currentFace.x - capturedFace.x) * videoRect.width),
+  )
+  const movementY = Math.max(
+    -maximumY,
+    Math.min(maximumY, (currentFace.y - capturedFace.y) * videoRect.height),
+  )
+  return {
+    x: videoRect.x + movementX,
+    y: videoRect.y + movementY,
+    width: videoRect.width,
+    height: videoRect.height,
+  }
 }
 
 function nearestObservation(

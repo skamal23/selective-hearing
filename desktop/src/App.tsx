@@ -14,6 +14,8 @@ import type {
   ProcessingProgress,
   RecentProject,
   Speaker,
+  TranscriptFormat,
+  TranscriptState,
   VideoProbe,
 } from './lib/types'
 
@@ -39,6 +41,14 @@ function App({ backend = tauriBackend }: AppProps) {
   const [openingProjectTitle, setOpeningProjectTitle] = useState('Conversation')
   const projectCache = useRef(new Map<string, Promise<PreparedProject>>())
   const openRequest = useRef(0)
+
+  const updateTranscript = useCallback((manifestPath: string, transcript: TranscriptState) => {
+    setProject((current) => (
+      current?.manifestPath === manifestPath
+        ? { ...current, transcript }
+        : current
+    ))
+  }, [])
 
   const loadProjectCached = useCallback((manifestPath: string) => {
     const cached = projectCache.current.get(manifestPath)
@@ -84,6 +94,25 @@ function App({ backend = tauriBackend }: AppProps) {
         setToast(message)
         setScreen('home')
       }),
+      resolvedBackend.onTranscriptProgress((event) => {
+        updateTranscript(event.manifestPath, {
+          status: 'preparing',
+          value: event.value,
+          message: event.message,
+        })
+      }),
+      resolvedBackend.onTranscriptReady((event) => {
+        updateTranscript(event.manifestPath, {
+          status: 'ready',
+          document: event.document,
+        })
+      }),
+      resolvedBackend.onTranscriptError((event) => {
+        updateTranscript(event.manifestPath, {
+          status: 'error',
+          message: event.message,
+        })
+      }),
       resolvedBackend.onFileDrop((path) => void selectVideo(path)),
     ]
     return () => {
@@ -91,7 +120,23 @@ function App({ backend = tauriBackend }: AppProps) {
         unlisteners.forEach((unlisten) => unlisten())
       })
     }
-  }, [resolvedBackend, refreshRecent, selectVideo])
+  }, [resolvedBackend, refreshRecent, selectVideo, updateTranscript])
+
+  useEffect(() => {
+    if (screen !== 'player' || !project || project.transcript.status !== 'missing') return
+    const manifestPath = project.manifestPath
+    updateTranscript(manifestPath, {
+      status: 'preparing',
+      value: null,
+      message: 'Preparing private transcription',
+    })
+    void resolvedBackend.startTranscription(manifestPath).catch((error) => {
+      updateTranscript(manifestPath, {
+        status: 'error',
+        message: String(error),
+      })
+    })
+  }, [project, resolvedBackend, screen, updateTranscript])
 
   useEffect(() => {
     let cancelled = false
@@ -182,6 +227,30 @@ function App({ backend = tauriBackend }: AppProps) {
     }
   }
 
+  const exportTranscript = async (
+    format: TranscriptFormat,
+    speaker: Speaker | null,
+  ) => {
+    if (!project) return
+    try {
+      const label = speaker?.label ?? 'Conversation'
+      const path = await resolvedBackend.exportTranscript(
+        project,
+        format,
+        speaker?.speakerId ?? null,
+        label,
+      )
+      if (path) setToast(`Saved ${path.split('/').pop()}`)
+    } catch (error) {
+      setToast(String(error))
+    }
+  }
+
+  const retryTranscript = () => {
+    if (!project) return
+    updateTranscript(project.manifestPath, { status: 'missing' })
+  }
+
   return (
     <div className="app-root">
       <AnimatePresence mode="wait" initial={false}>
@@ -216,6 +285,8 @@ function App({ backend = tauriBackend }: AppProps) {
               onBack={() => { setScreen('home'); void refreshRecent() }}
               onExportAudio={exportAudio}
               onExportVideo={exportVideo}
+              onExportTranscript={(format, speaker) => void exportTranscript(format, speaker)}
+              onRetryTranscript={retryTranscript}
               onSegmentPerson={resolvedBackend.segmentPerson}
             />
           </motion.div>

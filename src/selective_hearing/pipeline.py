@@ -18,11 +18,13 @@ from typing import Callable, Optional, Protocol, Sequence, Tuple
 import numpy as np
 import soundfile as sf
 
+from . import recovery as recovery_policy
 from .active_speaker import LRASDEngine
 from .assets import MODEL_ASSETS, require_assets, sha256_file
 from .association import (
     AssociationConfig,
     AssociationWindow,
+    FaceVoiceAssociation,
     associate_faces_to_voices,
 )
 from .chunked_extraction import ExtractionCancelled, extract_long
@@ -38,6 +40,7 @@ from .domain import (
     FaceTracklet,
     PreparedProject,
     ProcessingMetadata,
+    SpeakerTrack,
     TimeRange,
 )
 from .enrollment import (
@@ -54,6 +57,12 @@ from .focus import render_focus
 from .journal import JournalCorruptError, StageJournal
 from .media import normalize_audio_timeline, probe_video
 from .project import InvalidProjectError, load_project, save_manifest, validate_project_media
+from .recovery import (
+    candidate_quality,
+    plausible_speaker_count,
+    rank_association_people,
+    retry_speaker_counts,
+)
 from .stems import StemError, build_enrollment, render_target_stems
 
 ProgressCallback = Callable[[float, str], None]
@@ -339,10 +348,77 @@ def _prepare_video_diarization(
     reporter.update("faces", 1.0, f"Found {len(people)} persistent person(s)")
     _check_cancelled(token)
 
+    association_people = rank_association_people(
+        people,
+        tracklets,
+        minimum_evidence_seconds=components.association_config.minimum_evidence_seconds,
+    )
+    association_tracklet_ids = {
+        tracklet_id
+        for person in association_people
+        for tracklet_id in person.tracklet_ids
+    }
+    association_tracklets = tuple(
+        item for item in tracklets if item.tracklet_id in association_tracklet_ids
+    )
+    tracklet_by_id = {item.tracklet_id: item for item in association_tracklets}
+    score_cache = {}
+    score_calls = 0
+
+    def score(window: AssociationWindow):
+        nonlocal score_calls
+        _check_cancelled(token)
+        key = (
+            window.tracklet_id,
+            round(window.start_seconds, 4),
+            round(window.end_seconds, 4),
+        )
+        cached = score_cache.get(key)
+        if cached is not None:
+            return cached
+        score_calls += 1
+        reporter.update(
+            "association",
+            min(0.9, score_calls / max(len(association_tracklets) * 6, 1)),
+            "Matching visible speakers to voices",
+        )
+        result = tuple(
+            components.active_scorer.score_window(
+                processing_wav,
+                tracklet_by_id[window.tracklet_id],
+                window.start_seconds,
+                window.end_seconds,
+                cancellation=token,
+            )
+        )
+        score_cache[key] = result
+        return result
+
+    def associations_for(
+        candidate: Diarization,
+        config: AssociationConfig,
+    ):
+        partial = associate_faces_to_voices(
+            association_people,
+            association_tracklets,
+            candidate,
+            score,
+            config=config,
+        )
+        return _complete_associations(people, partial)
+
+    recovery_config = replace(
+        components.association_config,
+        maximum_windows_per_pair=max(
+            components.association_config.maximum_windows_per_pair,
+            4,
+        ),
+    )
     diarization_path = audio_dir / "diarization.json"
     diarization_inputs = {
         "audio": sha256_file(processing_wav),
         "implementation": _implementation_source_hash(components.diarizer),
+        "pipeline": _pipeline_implementation_hash_v3(components),
     }
     diarization_record = journal.get("diarization")
     diarization = None
@@ -363,46 +439,82 @@ def _prepare_video_diarization(
         journal.begin("diarization", inputs=diarization_inputs)
         try:
             reporter.update("diarization", 0.1, "Identifying voices across the video")
-            diarization = components.diarizer.diarize(
+            automatic = components.diarizer.diarize(
                 processing_wav, info.duration_seconds, cancellation=token
             )
+            associations = list(
+                associations_for(automatic, components.association_config)
+            )
+            diarization = automatic
+            best_quality = candidate_quality(diarization, associations)
+            plausible_count = plausible_speaker_count(
+                people,
+                tracklets,
+                minimum_evidence_seconds=(
+                    components.association_config.minimum_evidence_seconds
+                ),
+            )
+            automatic_count = len(automatic.speaker_ids)
+            needs_recovery = (
+                plausible_count > automatic_count
+                or best_quality.ready_count < min(plausible_count, automatic_count)
+            )
+            counts = ()
+            if needs_recovery:
+                try:
+                    expanded_associations = list(
+                        associations_for(automatic, recovery_config)
+                    )
+                except Exception:
+                    _check_cancelled(token)
+                else:
+                    associations = expanded_associations
+                    best_quality = candidate_quality(diarization, associations)
+                    counts = retry_speaker_counts(
+                        automatic_count,
+                        plausible_people=plausible_count,
+                    )
+            for index, speaker_count in enumerate(counts, start=1):
+                _check_cancelled(token)
+                reporter.update(
+                    "diarization",
+                    min(0.9, 0.1 + 0.8 * index / max(len(counts), 1)),
+                    f"Checking a {speaker_count}-voice interpretation",
+                )
+                try:
+                    candidate = components.diarizer.diarize(
+                        processing_wav,
+                        info.duration_seconds,
+                        speaker_count=speaker_count,
+                        cancellation=token,
+                    )
+                    candidate_associations = list(
+                        associations_for(candidate, recovery_config)
+                    )
+                except Exception:
+                    _check_cancelled(token)
+                    continue
+                quality = candidate_quality(candidate, candidate_associations)
+                if quality > best_quality:
+                    diarization = candidate
+                    associations = candidate_associations
+                    best_quality = quality
             _atomic_json(diarization_path, _diarization_payload(diarization))
             journal.complete("diarization", outputs={"json": sha256_file(diarization_path)})
         except Exception as error:
             journal.fail("diarization", _error_message(error))
             raise
+    else:
+        try:
+            associations = list(associations_for(diarization, recovery_config))
+        except Exception:
+            _check_cancelled(token)
+            associations = list(
+                associations_for(diarization, components.association_config)
+            )
     reporter.update("diarization", 1.0, f"Found {len(diarization.speaker_ids)} distinct voice(s)")
     _check_cancelled(token)
 
-    tracklet_by_id = {item.tracklet_id: item for item in tracklets}
-    score_calls = 0
-
-    def score(window: AssociationWindow):
-        nonlocal score_calls
-        _check_cancelled(token)
-        score_calls += 1
-        reporter.update(
-            "association",
-            min(0.9, score_calls / max(len(tracklets) * len(diarization.speaker_ids), 1)),
-            "Matching visible speakers to voices",
-        )
-        return components.active_scorer.score_window(
-            processing_wav,
-            tracklet_by_id[window.tracklet_id],
-            window.start_seconds,
-            window.end_seconds,
-            cancellation=token,
-        )
-
-    associations = list(
-        associate_faces_to_voices(
-            people,
-            tracklets,
-            diarization,
-            score,
-            config=components.association_config,
-        )
-    )
     reporter.update(
         "association",
         1.0,
@@ -1546,6 +1658,16 @@ def _pipeline_implementation_hash_v3(components: DiarizationPipelineComponents) 
             b"none" if implementation is None else _implementation_source(implementation)
         )
         digest.update(b"\0")
+    for implementation in (
+        recovery_policy.RecoveryQuality,
+        candidate_quality,
+        plausible_speaker_count,
+        rank_association_people,
+        retry_speaker_counts,
+        recovery_policy._ranked_people,
+    ):
+        digest.update(_implementation_source(implementation))
+        digest.update(b"\0")
     digest.update(repr(components.association_config).encode("utf-8"))
     digest.update(repr(components.enrollment_minimum_seconds).encode("ascii"))
     return digest.hexdigest()
@@ -1706,6 +1828,29 @@ def _diarization_payload(diarization: Diarization) -> dict:
             for item in diarization.segments
         ],
     }
+
+
+def _complete_associations(
+    people: Sequence[SpeakerTrack],
+    partial: Sequence[FaceVoiceAssociation],
+) -> Tuple[FaceVoiceAssociation, ...]:
+    by_person = {item.person_id: item for item in partial}
+    return tuple(
+        by_person.get(
+            person.speaker_id,
+            FaceVoiceAssociation(
+                person.speaker_id,
+                None,
+                "unavailable",
+                "not-evaluated",
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ),
+        )
+        for person in people
+    )
 
 
 def _speaker_activity(

@@ -9,6 +9,10 @@ import type {
   PersonMaskResult,
   ProcessingProgress,
   RecentProject,
+  TranscriptFailure,
+  TranscriptFormat,
+  TranscriptProgress,
+  TranscriptReady,
   VideoProbe,
 } from './types'
 
@@ -22,9 +26,19 @@ export interface Backend {
   onProgress(callback: (progress: ProcessingProgress) => void): Promise<UnlistenFn>
   onComplete(callback: (project: PreparedProject) => void): Promise<UnlistenFn>
   onError(callback: (message: string) => void): Promise<UnlistenFn>
+  startTranscription(manifestPath: string): Promise<void>
+  onTranscriptProgress(callback: (progress: TranscriptProgress) => void): Promise<UnlistenFn>
+  onTranscriptReady(callback: (result: TranscriptReady) => void): Promise<UnlistenFn>
+  onTranscriptError(callback: (failure: TranscriptFailure) => void): Promise<UnlistenFn>
   onFileDrop(callback: (path: string) => void): Promise<UnlistenFn>
   exportAudio(project: PreparedProject, trackId: string, label: string): Promise<string | null>
   exportVideo(project: PreparedProject, trackId: string, label: string): Promise<string | null>
+  exportTranscript(
+    project: PreparedProject,
+    format: TranscriptFormat,
+    speakerId: string | null,
+    label: string,
+  ): Promise<string | null>
   segmentPerson(request: PersonMaskRequest): Promise<PersonMaskResult | null>
   mediaUrl(path: string | null): string
 }
@@ -78,6 +92,22 @@ export const tauriBackend: Backend = {
     return listen<string>('processing-error', (event) => callback(event.payload))
   },
 
+  startTranscription(manifestPath) {
+    return invoke('start_transcription', { manifestPath })
+  },
+
+  onTranscriptProgress(callback) {
+    return listen<TranscriptProgress>('transcript-progress', (event) => callback(event.payload))
+  },
+
+  onTranscriptReady(callback) {
+    return listen<TranscriptReady>('transcript-ready', (event) => callback(event.payload))
+  },
+
+  onTranscriptError(callback) {
+    return listen<TranscriptFailure>('transcript-error', (event) => callback(event.payload))
+  },
+
   async onFileDrop(callback) {
     return getCurrentWebview().onDragDropEvent((event) => {
       if (event.payload.type === 'drop' && event.payload.paths.length === 1) {
@@ -111,6 +141,25 @@ export const tauriBackend: Backend = {
       manifestPath: project.manifestPath,
       trackId,
       destination: destination.endsWith('.mp4') ? destination : `${destination}.mp4`,
+    })
+  },
+
+  async exportTranscript(project, format, speakerId, label) {
+    const extension = format
+    const formatLabel = format === 'txt' ? 'Text' : format === 'vtt' ? 'WebVTT' : 'JSON'
+    const destination = await save({
+      title: `Export ${label} transcript`,
+      defaultPath: `${safeFilename(label)} Transcript.${extension}`,
+      filters: [{ name: `${formatLabel} Transcript`, extensions: [extension] }],
+    })
+    if (!destination) return null
+    return invoke<string>('export_transcript', {
+      manifestPath: project.manifestPath,
+      format,
+      speakerId,
+      destination: destination.endsWith(`.${extension}`)
+        ? destination
+        : `${destination}.${extension}`,
     })
   },
 

@@ -15,6 +15,10 @@ cached audio track for that person without interrupting playback.
 The app is an early technical preview. It is built for transparent local experimentation,
 not yet distributed as a signed or notarized macOS release.
 
+The current `.app` and DMG are development artifacts, not portable installers. They resolve
+the Python processing engine and FFmpeg from the source checkout used to build them. Use
+the repository launcher on that Mac; self-contained runtime packaging remains future work.
+
 ## Highlights
 
 - Click a visible person or their portrait to switch voices.
@@ -22,6 +26,9 @@ not yet distributed as a signed or notarized macOS release.
 - Reopen prepared videos instantly from the recent-projects view.
 - Export an isolated voice as MP3.
 - Export a shareable video containing only that person's speaking segments.
+- Follow a local, word-timed transcript while the video plays.
+- Search dialogue, jump to any spoken moment, and filter by person.
+- Export the whole transcript or one person's words as TXT, WebVTT, or JSON.
 - Keep source videos, derived audio, and face data on the local Mac.
 - Resume interrupted preparation from validated intermediate artifacts.
 
@@ -33,6 +40,9 @@ not yet distributed as a signed or notarized macOS release.
 4. LR-ASD scores visible speech to associate each persistent face with a voice.
 5. The pipeline renders and caches one timeline-aligned focus track per reliable match.
 6. The Tauri player switches between those tracks while the original video keeps playing.
+7. Parakeet TDT v3 transcribes the aligned original audio on the Apple Neural Engine.
+   Timestamped words are linked to each reliable speaker's activity and cached beside the
+   prepared project.
 
 The public build intentionally does not include the former WeSep-derived overlap separator
 because the upstream source has no redistribution license. During simultaneous speech,
@@ -68,6 +78,12 @@ The bootstrap script creates `.venv`, installs locked frontend dependencies, dow
 model files with SHA-256 verification, and builds the two native Swift helpers. Model
 weights and generated artifacts are stored locally and are not committed to Git.
 
+Opening a prepared video never waits for transcription. The transcript starts in the
+background and becomes available in the player when ready. The first transcript downloads
+the Parakeet Core ML model once; later runs use the local model cache. On the development
+Mac, a cached-model test transcribed a 10:08 conversation in about 4.3 seconds. Actual speed
+varies by Mac and video length.
+
 Prepared projects are written to:
 
 ```text
@@ -87,6 +103,11 @@ Results can degrade with tiny or heavily occluded faces, dubbed footage, rapid c
 identical-looking participants, severe background noise, and sustained overlapping speech.
 The app hides people when it cannot make a reliable face-to-voice association rather than
 presenting a low-confidence result.
+
+Transcription supports 25 European languages. Accuracy can decline with unsupported
+languages, heavy accents, crosstalk, music, poor recordings, and specialized names.
+Dialogue that cannot be assigned to one reliable visible person remains in the full
+conversation transcript as an unknown speaker rather than being attributed by guesswork.
 
 ## Development
 
@@ -114,8 +135,9 @@ swift build --package-path native/diarizer -c release
 ./scripts/test-person-mask.sh
 ```
 
-Tests marked `real_model` and `long_media` are opt-in because they require external media
-or substantially more time. See the marker descriptions in `pyproject.toml`.
+Tests marked `real_model` and `long_media` are opt-in because they require model downloads,
+external media, or substantially more time. See the marker descriptions in
+`pyproject.toml`.
 
 ## Architecture
 
@@ -127,6 +149,8 @@ React + TypeScript
  Python processing bridge
    |        |          |
  OpenCV  FluidAudio  FFmpeg
+            |
+      Parakeet Core ML
         |
  Swift Vision helper
 ```
@@ -134,15 +158,16 @@ React + TypeScript
 - `desktop/` contains the React interface and Tauri host.
 - `src/selective_hearing/` contains media validation, tracking, association, caching,
   export, and bridge code.
-- `native/diarizer/` wraps FluidAudio for local speaker diarization.
+- `native/diarizer/` wraps FluidAudio for local speaker diarization and transcription.
 - `native/person-mask/` generates the one-shot person-selection ripple mask.
 - `tests/` covers pipeline behavior, media safety, caching, export, and model contracts.
 
 ## Privacy
 
 Processing runs locally. The app does not require an account, API key, analytics service,
-or cloud upload. The bootstrap step accesses the network only to install dependencies and
-download declared model assets.
+or cloud upload. Network access is used to install dependencies and download declared
+model assets. The Parakeet transcription model is fetched on the first transcript and
+then runs from the local FluidAudio cache; video and audio are not uploaded.
 
 ## License
 

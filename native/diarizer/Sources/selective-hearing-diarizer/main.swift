@@ -38,11 +38,9 @@ private struct Output: Codable {
 private enum SelectiveHearingDiarizer {
     static func main() async {
         do {
-            guard CommandLine.arguments.count == 3 else {
-                throw HelperError.usage
-            }
-            let input = URL(fileURLWithPath: CommandLine.arguments[1]).standardizedFileURL
-            let output = URL(fileURLWithPath: CommandLine.arguments[2]).standardizedFileURL
+            let arguments = try Arguments.parse(CommandLine.arguments)
+            let input = arguments.input
+            let output = arguments.output
             guard FileManager.default.fileExists(atPath: input.path) else {
                 throw HelperError.missingInput(input.path)
             }
@@ -56,6 +54,7 @@ private enum SelectiveHearingDiarizer {
 
             var config = OfflineDiarizerConfig.default
             config.exclusiveSegments = false
+            config.clustering.numSpeakers = arguments.speakerCount
             let manager = OfflineDiarizerManager(config: config)
             try await manager.prepareModels()
 
@@ -106,8 +105,33 @@ private enum SelectiveHearingDiarizer {
     }
 }
 
+private struct Arguments {
+    let input: URL
+    let output: URL
+    let speakerCount: Int?
+
+    static func parse(_ values: [String]) throws -> Arguments {
+        guard values.count == 3 || values.count == 5 else {
+            throw HelperError.usage
+        }
+        let input = URL(fileURLWithPath: values[1]).standardizedFileURL
+        let output = URL(fileURLWithPath: values[2]).standardizedFileURL
+        guard values.count == 5 else {
+            return Arguments(input: input, output: output, speakerCount: nil)
+        }
+        guard values[3] == "--num-speakers",
+              let speakerCount = Int(values[4]),
+              (1...32).contains(speakerCount)
+        else {
+            throw HelperError.invalidSpeakerCount
+        }
+        return Arguments(input: input, output: output, speakerCount: speakerCount)
+    }
+}
+
 private enum HelperError: LocalizedError {
     case usage
+    case invalidSpeakerCount
     case missingInput(String)
     case invalidAudio
     case noSpeech
@@ -115,7 +139,9 @@ private enum HelperError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .usage:
-            return "Usage: selective-hearing-diarizer input.wav output.json"
+            return "Usage: selective-hearing-diarizer input.wav output.json [--num-speakers N]"
+        case .invalidSpeakerCount:
+            return "Speaker count must be an integer between 1 and 32"
         case .missingInput(let path):
             return "Input audio does not exist: \(path)"
         case .invalidAudio:

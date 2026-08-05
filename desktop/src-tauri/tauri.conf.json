@@ -44,7 +44,8 @@
       "icons/icon.icns"
     ],
     "resources": {
-      "../../native/person-mask/.build/release/selective-hearing-person-mask": "bin/selective-hearing-person-mask"
+      "../../native/person-mask/.build/release/selective-hearing-person-mask": "bin/selective-hearing-person-mask",
+      "../../native/diarizer/.build/release/selective-hearing-transcriber": "bin/selective-hearing-transcriber"
     },
     "android": {
       "debugApplicationIdSuffix": ".debug"

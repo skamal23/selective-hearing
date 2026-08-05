@@ -5,8 +5,11 @@ import {
   formatTime,
   hitTestSpeaker,
   isSpeaking,
+  normalizedVideoPoint,
   speakerHitAtPoint,
+  speakerFaceCenterAtTime,
   stageForProgress,
+  translatedMaskRect,
 } from './player'
 import type { Speaker } from './types'
 
@@ -56,6 +59,36 @@ describe('player geometry', () => {
     expect(
       speakerHitAtPoint([speaker], 1.12, 500, 500, 1000, 1000, 1920, 1080, 25),
     ).toBeNull()
+  })
+
+  it('normalizes the exact pointer inside a letterboxed video', () => {
+    const videoRect = displayedVideoRect(1000, 1000, 1920, 1080)
+
+    expect(normalizedVideoPoint({ x: 500, y: 500 }, videoRect)).toEqual({
+      x: 0.5,
+      y: 0.5,
+    })
+    expect(normalizedVideoPoint({ x: 500, y: 100 }, videoRect)).toBeNull()
+  })
+
+  it('returns a current normalized face center and rejects stale observations', () => {
+    expect(speakerFaceCenterAtTime(speaker, 1.01, 25)).toEqual({ x: 0.5, y: 0.5 })
+    expect(speakerFaceCenterAtTime(speaker, 1.12, 25)).toBeNull()
+  })
+
+  it('translates a captured full-frame mask with bounded face movement', () => {
+    const videoRect = { x: 10, y: 20, width: 1000, height: 500 }
+
+    const translated = translatedMaskRect(
+      videoRect,
+      { x: 0.5, y: 0.5 },
+      { x: 0.58, y: 0.62 },
+    )
+    expect(translated).toMatchObject({ y: 80, width: 1000, height: 500 })
+    expect(translated.x).toBeCloseTo(90)
+    expect(
+      translatedMaskRect(videoRect, { x: 0.5, y: 0.5 }, { x: 1, y: 0 }),
+    ).toEqual({ x: 160, y: -55, width: 1000, height: 500 })
   })
 })
 

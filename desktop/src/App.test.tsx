@@ -27,9 +27,14 @@ function testBackend(): Backend {
     onProgress: noopSubscription,
     onComplete: noopSubscription,
     onError: noopSubscription,
+    startTranscription: vi.fn().mockResolvedValue(undefined),
+    onTranscriptProgress: noopSubscription,
+    onTranscriptReady: noopSubscription,
+    onTranscriptError: noopSubscription,
     onFileDrop: noopSubscription,
     exportAudio: vi.fn(),
     exportVideo: vi.fn(),
+    exportTranscript: vi.fn(),
     segmentPerson: vi.fn().mockResolvedValue(null),
     mediaUrl: (path) => path ?? '',
   }
@@ -38,6 +43,10 @@ function testBackend(): Backend {
 describe('recent project opening', () => {
   it('warms the recent project once and reuses it when opened', async () => {
     const backend = testBackend()
+    const projectWithoutTranscript: PreparedProject = {
+      ...previewProject,
+      transcript: { status: 'missing' },
+    }
     let finishLoading: (project: PreparedProject) => void = () => undefined
     const pendingProject = new Promise<PreparedProject>((resolve) => {
       finishLoading = resolve
@@ -51,9 +60,12 @@ describe('recent project opening', () => {
     fireEvent.click(card)
 
     expect(await screen.findByLabelText('Loading Studio Conversation')).toBeInTheDocument()
-    finishLoading(previewProject)
+    finishLoading(projectWithoutTranscript)
     expect(await screen.findByRole('button', { name: 'Listen to original audio' })).toBeInTheDocument()
     expect(backend.loadProject).toHaveBeenCalledOnce()
+    await vi.waitFor(() => expect(backend.startTranscription).toHaveBeenCalledWith(
+      previewProject.manifestPath,
+    ))
   })
 
   it('keeps exact person segmentation optional in browser preview', async () => {

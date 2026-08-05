@@ -10,12 +10,16 @@ export interface RippleSelection {
   clickY: number
   faceX: number
   faceY: number
+  maskX: number
+  maskY: number
+  requestedAtMs: number
   videoRect: PixelRect
 }
 
 interface PersonSelectionRippleProps {
   selection: RippleSelection
   maskDataUrl: string | null
+  maskRect: PixelRect | null
 }
 
 type RippleStyle = CSSProperties & Record<`--${string}`, string | number>
@@ -25,24 +29,26 @@ export const LIQUID_RIPPLE_LIFETIME_MS = 800
 export function PersonSelectionRipple({
   selection,
   maskDataUrl,
+  maskRect,
 }: PersonSelectionRippleProps) {
-  const localX = selection.clickX - selection.videoRect.x
-  const localY = selection.clickY - selection.videoRect.y
+  const resolvedRect = maskRect ?? selection.videoRect
+  const localX = selection.maskX * resolvedRect.width
+  const localY = selection.maskY * resolvedRect.height
   const farthestCorner = Math.max(
     Math.hypot(localX, localY),
-    Math.hypot(selection.videoRect.width - localX, localY),
-    Math.hypot(localX, selection.videoRect.height - localY),
-    Math.hypot(selection.videoRect.width - localX, selection.videoRect.height - localY),
+    Math.hypot(resolvedRect.width - localX, localY),
+    Math.hypot(localX, resolvedRect.height - localY),
+    Math.hypot(resolvedRect.width - localX, resolvedRect.height - localY),
   )
   const pulseStyle: RippleStyle = {
     '--click-x': `${selection.clickX}px`,
     '--click-y': `${selection.clickY}px`,
   }
   const maskStyle: RippleStyle | undefined = maskDataUrl ? {
-    left: selection.videoRect.x,
-    top: selection.videoRect.y,
-    width: selection.videoRect.width,
-    height: selection.videoRect.height,
+    left: resolvedRect.x,
+    top: resolvedRect.y,
+    width: resolvedRect.width,
+    height: resolvedRect.height,
     '--mask-image': `url("${maskDataUrl}")`,
     '--mask-x': `${localX}px`,
     '--mask-y': `${localY}px`,

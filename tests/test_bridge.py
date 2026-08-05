@@ -140,3 +140,64 @@ def test_load_payload_reuses_video_probe_from_quick_validation(
         manifest_path=tmp_path / "manifest.json",
         video=video,
     )
+
+
+def test_transcribe_project_reports_non_blocking_progress_and_returns_document(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    project = object()
+    document = object()
+    payload = {"schemaVersion": 1, "cues": []}
+    transcriber = object()
+    monkeypatch.setattr(bridge, "load_project", Mock(return_value=project))
+    monkeypatch.setattr(bridge, "validate_project_media_quick", Mock())
+    monkeypatch.setattr(
+        bridge,
+        "FluidAudioTranscriber",
+        Mock(
+            side_effect=lambda helper_path, progress: (
+                progress(1.0, "Native helper finished"),
+                transcriber,
+            )[1]
+        ),
+    )
+    generate = Mock(return_value=document)
+    monkeypatch.setattr(bridge, "generate_project_transcript", generate)
+    monkeypatch.setattr(bridge, "transcript_document_payload", Mock(return_value=payload))
+    progress = Mock()
+    helper = tmp_path / "selective-hearing-transcriber"
+
+    result = bridge._transcribe_project(
+        tmp_path / "manifest.json",
+        helper,
+        progress=progress,
+    )
+
+    assert result == payload
+    generate.assert_called_once_with(project, transcriber)
+    assert progress.call_args_list == [
+        ((0.02, "Preparing the private transcription model"),),
+        ((0.94, "Finalizing local transcription"),),
+        ((0.96, "Linking words to speakers"),),
+        ((1.0, "Transcript ready"),),
+    ]
+
+
+def test_project_payload_includes_transcript_state(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "source.mp4"
+    original = tmp_path / "original.wav"
+    project = PreparedProject(
+        root=tmp_path,
+        source_video=source,
+        duration_seconds=2.0,
+        audio_tracks=(AudioTrack("original", "Original", original),),
+        version=3,
+    )
+    video = VideoInfo(source, 640, 360, 25.0, 0.0, 0.0, 2.0, True)
+    status = {"status": "ready", "document": {"cues": []}}
+    monkeypatch.setattr(bridge, "transcript_status_payload", Mock(return_value=status))
+
+    payload = project_payload(project, manifest_path=tmp_path / "manifest.json", video=video)
+
+    assert payload["transcript"] == status

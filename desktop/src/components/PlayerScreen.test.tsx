@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { PersonMaskRequest, PreparedProject } from '../lib/types'
@@ -33,6 +33,7 @@ const project: PreparedProject = {
       observations: [[0, 0.25, 0.25, 0.5, 0.5]],
     },
   ],
+  transcript: { status: 'missing' },
 }
 
 describe('PlayerScreen media playback', () => {
@@ -43,6 +44,9 @@ describe('PlayerScreen media playback', () => {
     play = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined)
     pause = vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => undefined)
     vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => undefined)
+    window.scrollTo = vi.fn()
+    HTMLElement.prototype.scrollTo = vi.fn()
+    Element.prototype.scrollIntoView = vi.fn()
   })
 
   afterEach(() => {
@@ -54,16 +58,20 @@ describe('PlayerScreen media playback', () => {
   const renderPlayer = ({
     segmentPerson = vi.fn().mockResolvedValue(null),
     captureFrame = vi.fn().mockResolvedValue('/9j/fixture'),
+    preparedProject = project,
   }: {
     segmentPerson?: (request: PersonMaskRequest) => Promise<{ requestId: number, pngBase64: string } | null>
     captureFrame?: (video: HTMLVideoElement) => Promise<string | null>
+    preparedProject?: PreparedProject
   } = {}) => render(
     <PlayerScreen
-      project={project}
+      project={preparedProject}
       mediaUrl={(path) => path ?? ''}
       onBack={vi.fn()}
       onExportAudio={vi.fn()}
       onExportVideo={vi.fn()}
+      onExportTranscript={vi.fn()}
+      onRetryTranscript={vi.fn()}
       onSegmentPerson={segmentPerson}
       captureFrame={captureFrame}
     />,
@@ -192,8 +200,8 @@ describe('PlayerScreen media playback', () => {
     pause.mockClear()
 
     fireEvent.pointerDown(container.querySelector('.video-shell')!, {
-      clientX: 640,
-      clientY: 360,
+      clientX: 400,
+      clientY: 300,
     })
 
     expect(container.querySelector('.selection-click-pulse')).toBeInTheDocument()
@@ -204,8 +212,8 @@ describe('PlayerScreen media playback', () => {
     await vi.waitFor(() => expect(segmentPerson).toHaveBeenCalledWith({
       requestId: 1,
       frameBase64: '/9j/fixture',
-      faceX: 0.5,
-      faceY: 0.5,
+      faceX: 0.3125,
+      faceY: 0.4166666666666667,
     }))
     await vi.waitFor(() => expect(container.querySelector('.person-mask-ripple')).toBeInTheDocument())
     expect(container.querySelector('.person-mask-charge')).toBeInTheDocument()
@@ -213,6 +221,85 @@ describe('PlayerScreen media playback', () => {
     expect(container.querySelector('.person-mask-wave-secondary')).toBeInTheDocument()
     expect(container.querySelector('.person-mask-refraction')).toBeInTheDocument()
     expect(container.querySelector('.person-mask-edge')).toBeInTheDocument()
+  })
+
+  it('moves a resolved mask with the selected face while the video continues', async () => {
+    const movingProject: PreparedProject = {
+      ...project,
+      speakers: [{
+        ...project.speakers[0],
+        observations: [
+          [0, 0.25, 0.25, 0.5, 0.5],
+          [0.2, 0.25, 0.35, 0.5, 0.5],
+        ],
+      }],
+    }
+    let resolveMask: (value: { requestId: number, pngBase64: string }) => void = () => undefined
+    const segmentPerson = vi.fn().mockReturnValue(new Promise((resolve) => {
+      resolveMask = resolve
+    }))
+    const { container } = renderPlayer({ preparedProject: movingProject, segmentPerson })
+    setVideoSurfaceRect(container)
+    const video = container.querySelector('video')!
+    let videoTime = 0
+    Object.defineProperty(video, 'currentTime', {
+      configurable: true,
+      get: () => videoTime,
+      set: (value: number) => { videoTime = value },
+    })
+
+    fireEvent.pointerDown(container.querySelector('.video-shell')!, {
+      clientX: 640,
+      clientY: 360,
+    })
+    await vi.waitFor(() => expect(segmentPerson).toHaveBeenCalledOnce())
+    videoTime = 0.2
+    resolveMask({ requestId: 1, pngBase64: 'iVBORw0KGgo=' })
+
+    await vi.waitFor(() => expect(container.querySelector('.person-mask-ripple')).toBeInTheDocument())
+    expect(
+      Number.parseFloat(container.querySelector<HTMLElement>('.person-mask-ripple')!.style.top),
+    ).toBeCloseTo(72)
+  })
+
+  it('does not paint a mask after playback has moved beyond its captured frame', async () => {
+    const laterProject: PreparedProject = {
+      ...project,
+      speakers: [{
+        ...project.speakers[0],
+        observations: [
+          [0, 0.25, 0.25, 0.5, 0.5],
+          [1, 0.25, 0.25, 0.5, 0.5],
+        ],
+      }],
+    }
+    let resolveMask: (value: { requestId: number, pngBase64: string }) => void = () => undefined
+    const segmentPerson = vi.fn().mockReturnValue(new Promise((resolve) => {
+      resolveMask = resolve
+    }))
+    const { container } = renderPlayer({ preparedProject: laterProject, segmentPerson })
+    setVideoSurfaceRect(container)
+    const video = container.querySelector('video')!
+    let videoTime = 0
+    Object.defineProperty(video, 'currentTime', {
+      configurable: true,
+      get: () => videoTime,
+      set: (value: number) => { videoTime = value },
+    })
+
+    fireEvent.pointerDown(container.querySelector('.video-shell')!, {
+      clientX: 640,
+      clientY: 360,
+    })
+    await vi.waitFor(() => expect(segmentPerson).toHaveBeenCalledOnce())
+    videoTime = 1
+    await act(async () => {
+      resolveMask({ requestId: 1, pngBase64: 'iVBORw0KGgo=' })
+      await Promise.resolve()
+    })
+
+    expect(container.querySelector('.selection-click-pulse')).toBeInTheDocument()
+    expect(container.querySelector('.person-mask-ripple')).not.toBeInTheDocument()
   })
 
   it('maps the mask to the bordered shell content box without a vertical offset', async () => {
@@ -275,5 +362,65 @@ describe('PlayerScreen media playback', () => {
     expect(shell).toContainElement(transport)
     expect(screen.queryByText('Ready')).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Normal playback speed' })).toBeInTheDocument()
+  })
+
+  it('opens transcripts in an independent bottom drawer without replacing the video', async () => {
+    const { container } = renderPlayer()
+    const video = container.querySelector('video')
+    const workspace = container.querySelector('.player-workspace')
+    const mediaColumn = container.querySelector('.media-column')
+    const videoShell = container.querySelector<HTMLElement>('.video-shell')
+
+    expect(container.querySelector('.speaker-rail')).toBeInTheDocument()
+    expect(videoShell).toHaveStyle({ aspectRatio: '1280 / 720' })
+    expect(screen.getByRole('region', { name: 'Speaker activity timeline' })).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open conversation transcript' }))
+    const transcript = screen.getByRole('complementary', { name: 'Transcript' })
+    expect(transcript).toBeInTheDocument()
+    expect(workspace).toHaveClass('transcript-visible')
+    expect(transcript.parentElement).toHaveClass('transcript-drawer')
+    expect(container.querySelector('.speaker-rail')).toBeInTheDocument()
+    expect(screen.getByRole('region', { name: 'Speaker activity timeline' })).toBeInTheDocument()
+    expect(container.querySelector('.media-column')).toBe(mediaColumn)
+    expect(container.querySelector('.video-shell')).toBe(videoShell)
+    expect(container.querySelector('video')).toBe(video)
+    expect(Element.prototype.scrollIntoView).toHaveBeenCalledWith({
+      behavior: 'smooth',
+      block: 'nearest',
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Collapse speaker activity' }))
+    await vi.waitFor(() => {
+      expect(screen.queryByRole('region', { name: 'Speaker activity timeline' })).not.toBeInTheDocument()
+    })
+    expect(screen.getByRole('complementary', { name: 'Transcript' })).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Expand speaker activity' }))
+    expect(screen.getByRole('region', { name: 'Speaker activity timeline' })).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Close transcript' }))
+    await vi.waitFor(() => {
+      expect(screen.queryByRole('complementary', { name: 'Transcript' })).not.toBeInTheDocument()
+    })
+    expect(workspace).not.toHaveClass('transcript-visible')
+    expect(container.querySelector('.speaker-rail')).toBeInTheDocument()
+    expect(container.querySelector('.media-column')).toBe(mediaColumn)
+    expect(container.querySelector('.video-shell')).toBe(videoShell)
+    expect(container.querySelector('video')).toBe(video)
+    expect(screen.getByRole('button', { name: 'Expand transcript' })).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open Person 1 transcript' }))
+    expect(screen.getByRole('complementary', { name: 'Transcript' })).toBeInTheDocument()
+    expect(container.querySelector('video')).toBe(video)
+  })
+
+  it('keeps transcript controls separate from voice selection', () => {
+    renderPlayer()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open Person 1 transcript' }))
+
+    expect(screen.getByRole('button', { name: 'Listen to original audio' })).toHaveClass('selected')
+    expect(screen.getAllByRole('button', { name: 'Listen to Person 1' })[0]).not.toHaveClass('selected')
   })
 })

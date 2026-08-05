@@ -84,6 +84,25 @@ def test_fluid_audio_runner_reads_valid_atomic_output(tmp_path: Path) -> None:
     assert len(result.segments) == 2
 
 
+def test_fluid_audio_runner_can_request_exact_speaker_count(tmp_path: Path) -> None:
+    audio = tmp_path / "audio.wav"
+    audio.touch()
+    helper = tmp_path / "helper"
+    helper.touch()
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        Path(command[2]).write_text(json.dumps(_payload()), encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    FluidAudioDiarizer(helper, runner=run).diarize(audio, 4.0, speaker_count=3)
+
+    assert commands == [
+        [str(helper.resolve()), str(audio.resolve()), commands[0][2], "--num-speakers", "3"]
+    ]
+
+
 def test_fluid_audio_runner_reports_process_failure(tmp_path: Path) -> None:
     helper = tmp_path / "helper"
     audio = tmp_path / "audio.wav"

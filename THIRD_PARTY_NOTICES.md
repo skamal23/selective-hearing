@@ -36,7 +36,7 @@ YuNet copyright (c) 2020 Shiqi Yu; its complete MIT notice is included at
 The complete font license is included at
 `desktop/src/assets/fonts/Jost-OFL.txt`.
 
-## FluidAudio and Community-1 Diarization
+## FluidAudio, Community-1 Diarization, and Parakeet ASR
 
 Selective Hearing uses FluidAudio revision
 `5fc19fcde8aff5970ab18c974b109891479384c2`, Copyright FluidInference
@@ -44,3 +44,10 @@ contributors, under the Apache License 2.0. FluidAudio's offline diarization
 model stack includes the pyannote Community-1 segmentation model. Its model card
 and attribution are available at
 https://huggingface.co/pyannote/speaker-diarization-community-1.
+
+Local transcription uses the Core ML conversion of NVIDIA Parakeet TDT 0.6B v3
+distributed at
+https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml. The model
+card identifies the model as CC-BY-4.0 and links to its source model and
+conversion details. Model weights are downloaded to the user's local FluidAudio
+cache on first use and are not redistributed inside this repository.

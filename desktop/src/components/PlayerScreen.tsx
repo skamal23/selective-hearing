@@ -1,6 +1,9 @@
 import {
   AudioLines,
+  BookOpenText,
+  ChevronDown,
   ChevronLeft,
+  ChevronUp,
   Expand,
   Layers3,
   Pause,
@@ -10,16 +13,27 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react'
-import { LayoutGroup, motion } from 'motion/react'
+import { AnimatePresence, LayoutGroup, motion } from 'motion/react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 
 import {
+  displayedVideoRect,
   formatTime,
   isSpeaking,
+  normalizedVideoPoint,
+  speakerFaceCenterAtTime,
   speakerHitAtPoint,
+  translatedMaskRect,
 } from '../lib/player'
 import { captureVideoFrame } from '../lib/frameCapture'
-import type { PersonMaskRequest, PersonMaskResult, PreparedProject, Speaker } from '../lib/types'
+import type {
+  PersonMaskRequest,
+  PersonMaskResult,
+  PreparedProject,
+  Speaker,
+  TranscriptFormat,
+} from '../lib/types'
+import type { PixelRect } from '../lib/player'
 import { ActivityTimeline } from './ActivityTimeline'
 import { AppChrome } from './AppChrome'
 import {
@@ -27,6 +41,16 @@ import {
   PersonSelectionRipple,
   type RippleSelection,
 } from './PersonSelectionRipple'
+import { TranscriptPanel } from './TranscriptPanel'
+
+const MAX_RIPPLE_RESPONSE_AGE_MS = 1100
+const MAX_RIPPLE_VIDEO_DRIFT_SECONDS = 0.65
+
+interface RippleState {
+  selection: RippleSelection
+  maskDataUrl: string | null
+  maskRect: PixelRect | null
+}
 
 interface PlayerScreenProps {
   project: PreparedProject
@@ -34,6 +58,8 @@ interface PlayerScreenProps {
   onBack: () => void
   onExportAudio: (speaker: Speaker) => Promise<void>
   onExportVideo: (speaker: Speaker) => Promise<void>
+  onExportTranscript: (format: TranscriptFormat, speaker: Speaker | null) => void
+  onRetryTranscript: () => void
   onSegmentPerson: (request: PersonMaskRequest) => Promise<PersonMaskResult | null>
   captureFrame?: (video: HTMLVideoElement) => Promise<string | null>
 }
@@ -44,12 +70,15 @@ export function PlayerScreen({
   onBack,
   onExportAudio,
   onExportVideo,
+  onExportTranscript,
+  onRetryTranscript,
   onSegmentPerson,
   captureFrame = captureVideoFrame,
 }: PlayerScreenProps) {
   const videoRef = useRef<HTMLVideoElement>(null)
   const audioRefs = useRef(new Map<string, HTMLAudioElement>())
   const videoSurfaceRef = useRef<HTMLDivElement>(null)
+  const transcriptDrawerRef = useRef<HTMLElement>(null)
   const audioSwitchRef = useRef(0)
   const selectedTrackRef = useRef(project.tracks[0]?.trackId ?? '')
   const [selectedTrackId, setSelectedTrackId] = useState(project.tracks[0]?.trackId ?? '')
@@ -59,10 +88,12 @@ export function PlayerScreen({
   const [playbackRate, setPlaybackRate] = useState(1)
   const [clickable, setClickable] = useState(false)
   const [selectionPulse, setSelectionPulse] = useState(0)
-  const [ripple, setRipple] = useState<{ selection: RippleSelection, maskDataUrl: string | null } | null>(null)
+  const [timelineOpen, setTimelineOpen] = useState(true)
+  const [transcriptOpen, setTranscriptOpen] = useState(false)
+  const [transcriptSpeakerId, setTranscriptSpeakerId] = useState<string | null>(null)
+  const [ripple, setRipple] = useState<RippleState | null>(null)
   const rippleGenerationRef = useRef(0)
   const activeRippleRef = useRef(0)
-  const requestTimerRef = useRef<number | null>(null)
   const clearRippleTimerRef = useRef<number | null>(null)
 
   const selectedTrack = useMemo(
@@ -99,9 +130,17 @@ export function PlayerScreen({
   }, [])
 
   useEffect(() => () => {
-    if (requestTimerRef.current !== null) window.clearTimeout(requestTimerRef.current)
     if (clearRippleTimerRef.current !== null) window.clearTimeout(clearRippleTimerRef.current)
+    activeRippleRef.current = 0
   }, [])
+
+  useEffect(() => {
+    if (!transcriptOpen) return
+    transcriptDrawerRef.current?.scrollIntoView({
+      behavior: 'smooth',
+      block: 'nearest',
+    })
+  }, [transcriptOpen])
 
   const togglePlayback = async () => {
     const video = videoRef.current
@@ -180,6 +219,10 @@ export function PlayerScreen({
   }
 
   const selectSpeaker = (speaker: Speaker) => selectTrack(speaker.trackId)
+  const openTranscript = (speakerId: string | null) => {
+    setTranscriptSpeakerId(speakerId)
+    setTranscriptOpen(true)
+  }
 
   const cyclePlaybackRate = () => {
     const rates = [1, 1.25, 1.5, 2]
@@ -227,30 +270,73 @@ export function PlayerScreen({
   const requestExactRipple = async (selection: RippleSelection) => {
     const video = videoRef.current
     if (!video || activeRippleRef.current !== selection.generation) return
-    const frameBase64 = await captureFrame(video)
-    if (!frameBase64 || activeRippleRef.current !== selection.generation) {
+    try {
+      const frameBase64 = await captureFrame(video)
+      if (!frameBase64 || activeRippleRef.current !== selection.generation) {
+        scheduleRippleClear(selection.generation, 220)
+        return
+      }
+      const result = await onSegmentPerson({
+        requestId: selection.generation,
+        frameBase64,
+        faceX: selection.maskX,
+        faceY: selection.maskY,
+      })
+      if (
+        !result
+        || result.requestId !== selection.generation
+        || activeRippleRef.current !== selection.generation
+      ) {
+        scheduleRippleClear(selection.generation, 220)
+        return
+      }
+      const surface = videoSurfaceRef.current
+      const speaker = project.speakers.find(
+        (candidate) => candidate.speakerId === selection.speakerId,
+      )
+      const latestTime = video.currentTime
+      const currentFace = speaker
+        ? speakerFaceCenterAtTime(speaker, latestTime, project.video.frameRate)
+        : null
+      if (
+        !surface
+        || !currentFace
+        || Date.now() - selection.requestedAtMs > MAX_RIPPLE_RESPONSE_AGE_MS
+        || Math.abs(latestTime - selection.timestamp) > MAX_RIPPLE_VIDEO_DRIFT_SECONDS
+      ) {
+        scheduleRippleClear(selection.generation, 220)
+        return
+      }
+      const bounds = surface.getBoundingClientRect()
+      const contentWidth = surface.clientWidth
+        || Math.max(0, bounds.width - surface.clientLeft * 2)
+      const contentHeight = surface.clientHeight
+        || Math.max(0, bounds.height - surface.clientTop * 2)
+      const currentVideoRect = displayedVideoRect(
+        contentWidth,
+        contentHeight,
+        project.video.width,
+        project.video.height,
+      )
+      const resolvedMaskRect = translatedMaskRect(
+        currentVideoRect,
+        { x: selection.faceX, y: selection.faceY },
+        currentFace,
+      )
+      setRipple((current) => (
+        current?.selection.generation === selection.generation
+          ? {
+              selection,
+              maskDataUrl: `data:image/png;base64,${result.pngBase64}`,
+              maskRect: resolvedMaskRect,
+            }
+          : current
+      ))
+      scheduleRippleClear(selection.generation, LIQUID_RIPPLE_LIFETIME_MS)
+    } catch (error) {
+      console.info('Could not render exact person feedback', error)
       scheduleRippleClear(selection.generation, 220)
-      return
     }
-    const result = await onSegmentPerson({
-      requestId: selection.generation,
-      frameBase64,
-      faceX: selection.faceX,
-      faceY: selection.faceY,
-    })
-    if (
-      !result
-      || result.requestId !== selection.generation
-      || activeRippleRef.current !== selection.generation
-    ) {
-      scheduleRippleClear(selection.generation, 220)
-      return
-    }
-    setRipple({
-      selection,
-      maskDataUrl: `data:image/png;base64,${result.pngBase64}`,
-    })
-    scheduleRippleClear(selection.generation, LIQUID_RIPPLE_LIFETIME_MS)
   }
 
   const handleVideoClick = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -260,27 +346,34 @@ export function PlayerScreen({
     const surface = videoSurfaceRef.current
     if (!surface) return
     const rect = surface.getBoundingClientRect()
+    const clickX = event.clientX - rect.left - surface.clientLeft
+    const clickY = event.clientY - rect.top - surface.clientTop
+    const maskPoint = normalizedVideoPoint(
+      { x: clickX, y: clickY },
+      hit.videoRect,
+    )
+    if (!maskPoint) return
     const generation = rippleGenerationRef.current + 1
     rippleGenerationRef.current = generation
     activeRippleRef.current = generation
-    if (requestTimerRef.current !== null) window.clearTimeout(requestTimerRef.current)
     if (clearRippleTimerRef.current !== null) window.clearTimeout(clearRippleTimerRef.current)
     const selection: RippleSelection = {
       generation,
       speakerId: speaker.speakerId,
       timestamp: videoRef.current?.currentTime ?? currentTime,
-      clickX: event.clientX - rect.left - surface.clientLeft,
-      clickY: event.clientY - rect.top - surface.clientTop,
+      clickX,
+      clickY,
       faceX: hit.normalizedFacePoint.x,
       faceY: hit.normalizedFacePoint.y,
+      maskX: maskPoint.x,
+      maskY: maskPoint.y,
+      requestedAtMs: Date.now(),
       videoRect: hit.videoRect,
     }
-    setRipple({ selection, maskDataUrl: null })
+    setRipple({ selection, maskDataUrl: null, maskRect: null })
     selectSpeaker(speaker)
     scheduleRippleClear(generation, 1200)
-    requestTimerRef.current = window.setTimeout(() => {
-      void requestExactRipple(selection)
-    }, 0)
+    void requestExactRipple(selection)
   }
 
   return (
@@ -297,11 +390,23 @@ export function PlayerScreen({
         </div>
       </div>
 
-      <div className="player-workspace">
+      <div className={`player-workspace ${transcriptOpen ? 'transcript-visible' : ''}`}>
         <aside className="speaker-rail" aria-label="Voices">
           <div className="rail-header">
             <span>Voices</span>
-            <small>{project.speakers.length}</small>
+            <span className="rail-header-actions">
+              <small>{project.speakers.length}</small>
+              <button
+                className={`rail-transcript-button transcript-${project.transcript.status}`}
+                type="button"
+                onClick={() => openTranscript(null)}
+                aria-label="Open conversation transcript"
+                title="Conversation transcript"
+              >
+                <BookOpenText size={15} />
+                {project.transcript.status === 'preparing' && <span className="transcript-status-dot" />}
+              </button>
+            </span>
           </div>
           <LayoutGroup>
             <button
@@ -317,25 +422,38 @@ export function PlayerScreen({
               const selected = speaker.speakerId === selectedSpeaker?.speakerId
               const speaking = isSpeaking(speaker.activity, currentTime)
               return (
-                <motion.button
+                <motion.div
                   layout
-                  className={`speaker-choice ${selected ? 'selected' : ''}`}
-                  type="button"
+                  className="speaker-choice-wrap"
                   key={speaker.speakerId}
-                  onClick={() => selectSpeaker(speaker)}
-                  aria-label={`Listen to ${speaker.label}`}
                 >
-                  <motion.span layout className="portrait">
-                    {speaker.thumbnailPath ? <img src={mediaUrl(speaker.thumbnailPath)} alt="" /> : <AudioLines size={18} />}
-                    {speaking && <span className="speaking-ring" />}
-                  </motion.span>
-                  <motion.span layout className="speaker-label">{speaker.label}</motion.span>
-                  {selected && (
-                    <motion.span className="listening-capsule" layoutId="listening-capsule">
-                      <AudioLines size={14} /> Now listening
+                  <button
+                    className={`speaker-choice ${selected ? 'selected' : ''}`}
+                    type="button"
+                    onClick={() => selectSpeaker(speaker)}
+                    aria-label={`Listen to ${speaker.label}`}
+                  >
+                    <motion.span layout className="portrait">
+                      {speaker.thumbnailPath ? <img src={mediaUrl(speaker.thumbnailPath)} alt="" /> : <AudioLines size={18} />}
+                      {speaking && <span className="speaking-ring" />}
                     </motion.span>
-                  )}
-                </motion.button>
+                    <motion.span layout className="speaker-label">{speaker.label}</motion.span>
+                    {selected && (
+                      <motion.span className="listening-capsule" layoutId="listening-capsule">
+                        <AudioLines size={14} /> Now listening
+                      </motion.span>
+                    )}
+                  </button>
+                  <button
+                    className="speaker-transcript-button"
+                    type="button"
+                    onClick={() => openTranscript(speaker.speakerId)}
+                    aria-label={`Open ${speaker.label} transcript`}
+                    title={`${speaker.label} transcript`}
+                  >
+                    <BookOpenText size={14} />
+                  </button>
+                </motion.div>
               )
             })}
           </LayoutGroup>
@@ -345,6 +463,7 @@ export function PlayerScreen({
           <div
             className={`video-shell ${clickable ? 'clickable-person' : ''}`}
             ref={videoSurfaceRef}
+            style={{ aspectRatio: `${project.video.width} / ${project.video.height}` }}
             onPointerMove={(event) => setClickable(Boolean(speakerAtPointer(event)))}
             onPointerLeave={() => setClickable(false)}
             onPointerDown={handleVideoClick}
@@ -376,6 +495,7 @@ export function PlayerScreen({
               <PersonSelectionRipple
                 selection={ripple.selection}
                 maskDataUrl={ripple.maskDataUrl}
+                maskRect={ripple.maskRect}
               />
             )}
             {project.tracks.map((track) => (
@@ -443,16 +563,72 @@ export function PlayerScreen({
             </div>
           </div>
 
-          <ActivityTimeline
-            project={project}
-            currentTime={currentTime}
-            selectedSpeakerId={selectedSpeaker?.speakerId ?? null}
-            mediaUrl={mediaUrl}
-            onSeek={seek}
-            onSelectSpeaker={selectSpeaker}
-            onExportAudio={(speaker) => void onExportAudio(speaker)}
-            onExportVideo={(speaker) => void onExportVideo(speaker)}
-          />
+          <div className="player-drawers">
+            <section className={`bottom-drawer timeline-drawer ${timelineOpen ? 'open' : ''}`}>
+              <button
+                className="drawer-toggle"
+                type="button"
+                onClick={() => setTimelineOpen((open) => !open)}
+                aria-expanded={timelineOpen}
+                aria-label={`${timelineOpen ? 'Collapse' : 'Expand'} speaker activity`}
+              >
+                <span><AudioLines size={15} /> Speaker activity</span>
+                {timelineOpen ? <ChevronDown size={16} /> : <ChevronUp size={16} />}
+              </button>
+              <AnimatePresence initial={false}>
+                {timelineOpen && (
+                  <motion.div
+                    className="drawer-content"
+                    initial={{ height: 0, opacity: 0 }}
+                    animate={{ height: 'auto', opacity: 1 }}
+                    exit={{ height: 0, opacity: 0 }}
+                    transition={{ duration: 0.2, ease: [0.23, 1, 0.32, 1] }}
+                  >
+                    <ActivityTimeline
+                      project={project}
+                      currentTime={currentTime}
+                      selectedSpeakerId={selectedSpeaker?.speakerId ?? null}
+                      mediaUrl={mediaUrl}
+                      onSeek={seek}
+                      onSelectSpeaker={selectSpeaker}
+                      onExportAudio={(speaker) => void onExportAudio(speaker)}
+                      onExportVideo={(speaker) => void onExportVideo(speaker)}
+                    />
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            </section>
+
+            <section
+              ref={transcriptDrawerRef}
+              className={`bottom-drawer transcript-drawer ${transcriptOpen ? 'open' : ''}`}
+            >
+              {transcriptOpen ? (
+                <TranscriptPanel
+                  transcript={project.transcript}
+                  speakers={project.speakers}
+                  currentTime={currentTime}
+                  focusedSpeakerId={transcriptSpeakerId}
+                  mediaUrl={mediaUrl}
+                  onClose={() => setTranscriptOpen(false)}
+                  onSeek={seek}
+                  onRetry={onRetryTranscript}
+                  onExport={onExportTranscript}
+                />
+              ) : (
+                <button
+                  className="drawer-toggle"
+                  type="button"
+                  onClick={() => openTranscript(null)}
+                  aria-expanded="false"
+                  aria-label="Expand transcript"
+                >
+                  <span><BookOpenText size={15} /> Transcript</span>
+                  <ChevronUp size={16} />
+                </button>
+              )}
+            </section>
+          </div>
         </section>
       </div>
     </main>

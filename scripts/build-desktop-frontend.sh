@@ -10,6 +10,7 @@ if [[ -z "$NODE_BIN" ]]; then
 fi
 
 export PATH="${NODE_BIN:h}:$PATH"
+swift build --package-path "$ROOT/native/diarizer" -c release
 swift build --package-path "$ROOT/native/person-mask" -c release
 
 cd "$ROOT/desktop"

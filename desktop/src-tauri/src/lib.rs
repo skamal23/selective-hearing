@@ -1,16 +1,27 @@
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 
 #[derive(Default)]
 struct ProcessState {
     child: Mutex<Option<Child>>,
+}
+
+#[derive(Default)]
+struct TranscriptProcessState {
+    gate: Mutex<()>,
+    active: Mutex<HashSet<PathBuf>>,
+    children: Mutex<HashMap<PathBuf, Child>>,
 }
 
 #[derive(Default)]
@@ -92,6 +103,58 @@ fn person_mask_helper_path() -> Result<PathBuf, String> {
                 "Person-mask helper is missing. Run scripts/bootstrap.sh first. Searched: {searched}"
             )
         })
+}
+
+fn transcriber_helper_candidates(executable: &std::path::Path, root: PathBuf) -> Vec<PathBuf> {
+    let bundled = executable
+        .parent()
+        .and_then(|macos| macos.parent())
+        .map(|contents| {
+            contents
+                .join("Resources/bin")
+                .join("selective-hearing-transcriber")
+        });
+    let development = root.join("native/diarizer/.build/release/selective-hearing-transcriber");
+    bundled.into_iter().chain([development]).collect()
+}
+
+fn transcriber_helper_path() -> Result<PathBuf, String> {
+    let executable = std::env::current_exe()
+        .map_err(|error| format!("Could not locate the Selective Hearing executable: {error}"))?;
+    let candidates = transcriber_helper_candidates(&executable, project_root());
+    candidates
+        .iter()
+        .find(|path| path.is_file())
+        .cloned()
+        .ok_or_else(|| {
+            let searched = candidates
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "Local transcription helper is missing. Run scripts/bootstrap.sh first. Searched: {searched}"
+            )
+        })
+}
+
+fn reserve_transcript_job(active: &mut HashSet<PathBuf>, manifest: PathBuf) -> bool {
+    active.insert(manifest)
+}
+
+fn stop_process_tree(child: &mut Child) {
+    let group = format!("-{}", child.id());
+    let _ = Command::new("/bin/kill").args(["-TERM", &group]).status();
+    for _ in 0..20 {
+        if child.try_wait().ok().flatten().is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let _ = Command::new("/bin/kill").args(["-KILL", &group]).status();
+    if child.try_wait().ok().flatten().is_none() {
+        let _ = child.wait();
+    }
 }
 
 fn spawn_person_mask_process() -> Result<PersonMaskProcess, String> {
@@ -229,6 +292,7 @@ fn bridge_command(arguments: &[String]) -> Result<Command, String> {
     let mut command = Command::new(python);
     command
         .current_dir(root)
+        .process_group(0)
         .arg("-m")
         .arg("selective_hearing.bridge")
         .args(arguments)
@@ -298,6 +362,12 @@ async fn load_prepared_project(manifest_path: String) -> Result<Value, String> {
 }
 
 #[tauri::command]
+async fn get_transcript(manifest_path: String) -> Result<Value, String> {
+    let response = run_bridge(vec!["transcript-status".into(), manifest_path]).await?;
+    Ok(response["transcript"].clone())
+}
+
+#[tauri::command]
 fn start_processing(
     app: AppHandle,
     state: State<'_, Arc<ProcessState>>,
@@ -305,18 +375,24 @@ fn start_processing(
 ) -> Result<(), String> {
     let mut command = bridge_command(&["prepare".into(), video_path])?;
     let mut child = command.spawn().map_err(|error| error.to_string())?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Could not read processing progress".to_string())?;
+    let stdout = match child.stdout.take() {
+        Some(stdout) => stdout,
+        None => {
+            stop_process_tree(&mut child);
+            return Err("Could not read processing progress".to_string());
+        }
+    };
     let stderr = child.stderr.take();
     {
-        let mut current = state
-            .child
-            .lock()
-            .map_err(|_| "Processing state is unavailable")?;
+        let mut current = match state.child.lock() {
+            Ok(current) => current,
+            Err(_) => {
+                stop_process_tree(&mut child);
+                return Err("Processing state is unavailable".to_string());
+            }
+        };
         if current.is_some() {
-            let _ = child.kill();
+            stop_process_tree(&mut child);
             return Err("A video is already being prepared".into());
         }
         *current = Some(child);
@@ -398,8 +474,184 @@ fn cancel_processing(state: State<'_, Arc<ProcessState>>) -> Result<(), String> 
         .lock()
         .map_err(|_| "Processing state is unavailable")?;
     if let Some(child) = current.as_mut() {
-        child.kill().map_err(|error| error.to_string())?;
+        stop_process_tree(child);
     }
+    Ok(())
+}
+
+#[tauri::command]
+fn start_transcription(
+    app: AppHandle,
+    state: State<'_, Arc<TranscriptProcessState>>,
+    manifest_path: String,
+) -> Result<(), String> {
+    let manifest = PathBuf::from(&manifest_path)
+        .canonicalize()
+        .map_err(|error| format!("Transcript project is unavailable: {error}"))?;
+    let _gate = state
+        .gate
+        .lock()
+        .map_err(|_| "Transcript state is unavailable")?;
+    {
+        let active = state
+            .active
+            .lock()
+            .map_err(|_| "Transcript state is unavailable")?;
+        if active.contains(&manifest) {
+            return Ok(());
+        }
+    }
+    let mut previous = {
+        let mut children = state
+            .children
+            .lock()
+            .map_err(|_| "Transcript state is unavailable")?;
+        children.drain().map(|(_, child)| child).collect::<Vec<_>>()
+    };
+    for child in &mut previous {
+        stop_process_tree(child);
+    }
+    {
+        let mut active = state
+            .active
+            .lock()
+            .map_err(|_| "Transcript state is unavailable")?;
+        active.clear();
+        reserve_transcript_job(&mut active, manifest.clone());
+    }
+
+    let helper = match transcriber_helper_path() {
+        Ok(path) => path,
+        Err(error) => {
+            if let Ok(mut active) = state.active.lock() {
+                active.remove(&manifest);
+            }
+            return Err(error);
+        }
+    };
+    let mut command = match bridge_command(&[
+        "transcribe".into(),
+        manifest.display().to_string(),
+        helper.display().to_string(),
+    ]) {
+        Ok(command) => command,
+        Err(error) => {
+            if let Ok(mut active) = state.active.lock() {
+                active.remove(&manifest);
+            }
+            return Err(error);
+        }
+    };
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            if let Ok(mut active) = state.active.lock() {
+                active.remove(&manifest);
+            }
+            return Err(error.to_string());
+        }
+    };
+    let stdout = match child.stdout.take() {
+        Some(stdout) => stdout,
+        None => {
+            stop_process_tree(&mut child);
+            if let Ok(mut active) = state.active.lock() {
+                active.remove(&manifest);
+            }
+            return Err("Could not read transcription progress".to_string());
+        }
+    };
+    let stderr = child.stderr.take();
+    {
+        let mut children = match state.children.lock() {
+            Ok(children) => children,
+            Err(_) => {
+                stop_process_tree(&mut child);
+                if let Ok(mut active) = state.active.lock() {
+                    active.remove(&manifest);
+                }
+                return Err("Transcript state is unavailable".to_string());
+            }
+        };
+        children.insert(manifest.clone(), child);
+    }
+
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn(async move {
+        let worker_app = app.clone();
+        let event_manifest = manifest.display().to_string();
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            let stderr_handle = stderr.map(|stream| {
+                std::thread::spawn(move || {
+                    let mut output = String::new();
+                    let mut reader = BufReader::new(stream);
+                    let _ = reader.read_to_string(&mut output);
+                    output
+                })
+            });
+            let reader = BufReader::new(stdout);
+            let mut completed = false;
+            let mut failure = None;
+            for line in reader.lines().map_while(Result::ok) {
+                let Ok(payload) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                match payload.get("type").and_then(Value::as_str) {
+                    Some("progress") => {
+                        let _ = worker_app.emit("transcript-progress", payload);
+                    }
+                    Some("complete") => {
+                        completed = true;
+                        let _ = worker_app.emit("transcript-ready", payload);
+                    }
+                    Some("error") => {
+                        failure = payload["message"].as_str().map(str::to_owned);
+                    }
+                    _ => {}
+                }
+            }
+            let status = state
+                .children
+                .lock()
+                .ok()
+                .and_then(|mut children| children.remove(&manifest))
+                .and_then(|mut child| child.wait().ok());
+            if let Ok(mut active) = state.active.lock() {
+                active.remove(&manifest);
+            }
+            let stderr = stderr_handle
+                .and_then(|handle| handle.join().ok())
+                .unwrap_or_default();
+            if !completed {
+                let message = failure.unwrap_or_else(|| {
+                    if stderr.trim().is_empty() {
+                        match status.and_then(|value| value.code()) {
+                            Some(code) => format!("Transcription stopped with exit code {code}"),
+                            None => "Transcription stopped".to_string(),
+                        }
+                    } else {
+                        stderr
+                            .trim()
+                            .lines()
+                            .last()
+                            .unwrap_or("Transcription failed")
+                            .to_string()
+                    }
+                });
+                let _ = worker_app.emit(
+                    "transcript-error",
+                    json!({"manifestPath": event_manifest, "message": message}),
+                );
+            }
+        })
+        .await;
+        if let Err(error) = result {
+            let _ = app.emit(
+                "transcript-error",
+                json!({"manifestPath": manifest_path, "message": error.to_string()}),
+            );
+        }
+    });
     Ok(())
 }
 
@@ -432,6 +684,26 @@ async fn export_video(
         destination,
     ])
     .await?;
+    Ok(response["path"].as_str().unwrap_or_default().to_string())
+}
+
+#[tauri::command]
+async fn export_transcript(
+    manifest_path: String,
+    format: String,
+    destination: String,
+    speaker_id: Option<String>,
+) -> Result<String, String> {
+    let mut arguments = vec![
+        "export-transcript".into(),
+        manifest_path,
+        format,
+        destination,
+    ];
+    if let Some(speaker_id) = speaker_id {
+        arguments.extend(["--speaker-id".into(), speaker_id]);
+    }
+    let response = run_bridge(arguments).await?;
     Ok(response["path"].as_str().unwrap_or_default().to_string())
 }
 
@@ -515,6 +787,7 @@ async fn segment_person(
 pub fn run() {
     let app = tauri::Builder::default()
         .manage(Arc::new(ProcessState::default()))
+        .manage(Arc::new(TranscriptProcessState::default()))
         .manage(Arc::new(PersonMaskState::default()))
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
@@ -531,10 +804,13 @@ pub fn run() {
             probe_video,
             list_recent_projects,
             load_prepared_project,
+            get_transcript,
             start_processing,
             cancel_processing,
+            start_transcription,
             export_audio,
             export_video,
+            export_transcript,
             segment_person,
         ])
         .build(tauri::generate_context!())
@@ -545,12 +821,19 @@ pub fn run() {
             let state = app_handle.state::<Arc<ProcessState>>();
             if let Ok(mut current) = state.child.lock() {
                 if let Some(child) = current.as_mut() {
-                    let _ = child.kill();
+                    stop_process_tree(child);
                 }
             };
             let person_mask_state = app_handle.state::<Arc<PersonMaskState>>();
             if let Ok(mut process) = person_mask_state.process.lock() {
                 stop_person_mask_process(&mut process);
+            };
+            let transcript_state = app_handle.state::<Arc<TranscriptProcessState>>();
+            if let Ok(mut children) = transcript_state.children.lock() {
+                for child in children.values_mut() {
+                    stop_process_tree(child);
+                }
+                children.clear();
             };
         }
     });
@@ -624,5 +907,37 @@ mod tests {
                 "/workspace/native/person-mask/.build/release/selective-hearing-person-mask"
             )
         );
+    }
+
+    #[test]
+    fn transcriber_helper_prefers_the_bundled_app_resource() {
+        let executable =
+            PathBuf::from("/Applications/Selective Hearing.app/Contents/MacOS/selective-hearing");
+        let candidates = transcriber_helper_candidates(&executable, PathBuf::from("/workspace"));
+
+        assert_eq!(
+            candidates[0],
+            PathBuf::from(
+                "/Applications/Selective Hearing.app/Contents/Resources/bin/".to_owned()
+                    + "selective-hearing-transcriber"
+            )
+        );
+        assert_eq!(
+            candidates[1],
+            PathBuf::from(
+                "/workspace/native/diarizer/.build/release/selective-hearing-transcriber"
+            )
+        );
+    }
+
+    #[test]
+    fn transcript_job_reservation_is_idempotent() {
+        let mut active = std::collections::HashSet::new();
+        let manifest = PathBuf::from("/tmp/project/manifest.json");
+
+        assert!(reserve_transcript_job(&mut active, manifest.clone()));
+        assert!(!reserve_transcript_job(&mut active, manifest.clone()));
+        active.remove(&manifest);
+        assert!(reserve_transcript_job(&mut active, manifest));
     }
 }

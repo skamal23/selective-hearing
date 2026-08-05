@@ -18,3 +18,8 @@ npm test
 npm run lint
 npm run build
 ```
+
+The transcript drawer is intentionally independent from the media elements. Opening,
+closing, searching, or filtering a transcript must not replace the mounted video or any
+preloaded audio track. Transcription progress arrives through Tauri events while playback
+remains available.

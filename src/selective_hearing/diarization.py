@@ -59,6 +59,7 @@ class FluidAudioDiarizer:
         audio_path: Path,
         duration_seconds: float,
         *,
+        speaker_count: int | None = None,
         cancellation: Optional[Cancellation] = None,
     ) -> Diarization:
         if cancellation is not None and cancellation.is_cancelled():
@@ -72,10 +73,16 @@ class FluidAudioDiarizer:
             raise DiarizationError(f"Diarization audio does not exist: {audio_path}")
         if not math.isfinite(duration_seconds) or duration_seconds <= 0:
             raise ValueError("audio duration must be finite and positive")
+        if speaker_count is not None and (
+            isinstance(speaker_count, bool) or not 1 <= speaker_count <= 32
+        ):
+            raise ValueError("speaker count must be an integer between 1 and 32")
 
         with tempfile.TemporaryDirectory(prefix="selective-hearing-diarization-") as temp:
             output_path = Path(temp) / "diarization.json"
             command = [str(self.helper_path), str(audio_path), str(output_path)]
+            if speaker_count is not None:
+                command.extend(("--num-speakers", str(speaker_count)))
             try:
                 completed = self._runner(
                     command,
